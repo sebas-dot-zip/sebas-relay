@@ -1,0 +1,36 @@
+name: Nightly scan
+
+# Scans the published :1 image for both platforms every night. A failure means
+# a fixable HIGH or CRITICAL vulnerability: cut a patch release (CHANGELOG.md,
+# then a vX.Y.Z tag); the build picks up Alpine's fixes and Dependabot's coturn
+# bumps. GitHub emails the repository's owners about failed runs.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux/amd64, linux/arm64]
+    steps:
+      - name: Trivy
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          image=ghcr.io/sebas-dot-zip/sebas-relay:1
+          if ! docker manifest inspect "$image" >/dev/null 2>&1; then
+            echo "$image isn't published yet; nothing to scan."
+            exit 0
+          fi
+          docker run --rm \
+            aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c \
+            image --image-src remote --platform "$PLATFORM" --scanners vuln \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress "$image"

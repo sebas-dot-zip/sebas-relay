@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint and unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: shellcheck -x rootfs/usr/local/bin/sebas-relay rootfs/usr/local/lib/sebas-relay/lib.sh test/unit.sh test/integration.sh
+      - name: Python syntax
+        run: python3 -m py_compile test/turn_check.py
+      - name: Unit tests (dash)
+        run: dash test/unit.sh
+
+  image:
+    name: Image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: docker build --pull --build-arg VERSION=ci --build-arg REVISION="$GITHUB_SHA" -t sebas-relay:ci .
+      - name: Unit tests (BusyBox, in the image)
+        run: docker run --rm -v "$PWD/test:/test:ro" --entrypoint sh sebas-relay:ci /test/unit.sh /usr/local/lib/sebas-relay/lib.sh
+      - name: Integration tests
+        run: sh test/integration.sh sebas-relay:ci
+      - name: Vulnerabilities (Trivy; fixable HIGH and CRITICAL fail)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c \
+            image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            --no-progress sebas-relay:ci

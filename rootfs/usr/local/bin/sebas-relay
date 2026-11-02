@@ -1,0 +1,337 @@
+#!/bin/sh
+# sebas-relay: runs coturn as a Sebas relay, configured from the environment.
+#
+#   sebas-relay run            start the relay (the image's default command)
+#   sebas-relay link           print the link code to paste into Sebas
+#   sebas-relay link --manual  print the URLs and secret to type in instead
+#   sebas-relay rotate-secret  replace the generated secret and print the new link code
+#   sebas-relay healthcheck    one STUN Binding against the running relay
+#   sebas-relay version        print the kit and coturn versions
+#
+# Settings: see README.md. Everything has a default; the shared secret is
+# generated on first start and kept in /data.
+set -eu
+export LC_ALL=C
+
+SR_LIB=${SR_LIB:-/usr/local/lib/sebas-relay}
+# shellcheck source=rootfs/usr/local/lib/sebas-relay/lib.sh
+. "$SR_LIB/lib.sh"
+
+SR_RUN_DIR=${SR_RUN_DIR:-/run/sebas-relay}
+SR_DATA_DIR=${SR_DATA_DIR:-/data}
+SR_STUN_SERVER=${SR_STUN_SERVER:-stun.cloudflare.com}
+SR_STUN_PORT=${SR_STUN_PORT:-3478}
+# How often to re-check the public address (seconds) when it is detected.
+SR_IP_CHECK_SECONDS=${SR_IP_CHECK_SECONDS:-300}
+
+say() { printf 'sebas-relay: %s\n' "$*"; }
+fail() {
+    printf 'sebas-relay: not starting: %s\n' "$*" >&2
+    exit 1
+}
+
+kit_version() {
+    cat "$SR_LIB/VERSION" 2>/dev/null || echo dev
+}
+
+# --- Settings ------------------------------------------------------------------
+
+# The shared secret: SEBAS_RELAY_SECRET, SEBAS_RELAY_SECRET_FILE, or the one
+# generated on first start in $SR_DATA_DIR/secret. Sets SR_SECRET.
+resolve_secret() {
+    if [ -n "${SEBAS_RELAY_SECRET:-}" ]; then
+        SR_SECRET=$SEBAS_RELAY_SECRET
+    elif [ -n "${SEBAS_RELAY_SECRET_FILE:-}" ]; then
+        [ -r "$SEBAS_RELAY_SECRET_FILE" ] ||
+            fail "SEBAS_RELAY_SECRET_FILE ($SEBAS_RELAY_SECRET_FILE) isn't readable by uid $(id -u)"
+        SR_SECRET=$(tr -d '\r\n' <"$SEBAS_RELAY_SECRET_FILE")
+    else
+        if [ ! -s "$SR_DATA_DIR/secret" ]; then
+            [ -w "$SR_DATA_DIR" ] ||
+                fail "$SR_DATA_DIR isn't writable by uid $(id -u); mount a volume there (see compose.yml)"
+            (umask 077 && sr_generate_secret >"$SR_DATA_DIR/secret.new" && mv "$SR_DATA_DIR/secret.new" "$SR_DATA_DIR/secret")
+            say "generated a new shared secret in $SR_DATA_DIR/secret"
+        fi
+        SR_SECRET=$(tr -d '\r\n' <"$SR_DATA_DIR/secret")
+    fi
+    problem=$(sr_secret_problem "$SR_SECRET")
+    [ -z "$problem" ] || fail "the shared secret is unusable: $problem. Generate one in Sebas (Settings -> Network -> Your relay -> Generate) or leave it unset to have one generated"
+}
+
+resolve_public_ip() {
+    wanted=${SEBAS_RELAY_PUBLIC_IP:-auto}
+    if [ "$wanted" = auto ]; then
+        SR_PUBLIC_IP_AUTO=1
+        attempt=1
+        SR_PUBLIC_IP=''
+        while [ $attempt -le 3 ] && [ -z "$SR_PUBLIC_IP" ]; do
+            SR_PUBLIC_IP=$(sr_stun_public_ip "$SR_STUN_SERVER" "$SR_STUN_PORT" || true)
+            attempt=$((attempt + 1))
+        done
+        [ -n "$SR_PUBLIC_IP" ] ||
+            fail "couldn't find this connection's public IPv4 address (STUN to $SR_STUN_SERVER:$SR_STUN_PORT). Check the internet connection or set SEBAS_RELAY_PUBLIC_IP"
+    else
+        SR_PUBLIC_IP_AUTO=''
+        SR_PUBLIC_IP=$wanted
+    fi
+    sr_is_ipv4 "$SR_PUBLIC_IP" || fail "SEBAS_RELAY_PUBLIC_IP ($SR_PUBLIC_IP) isn't an IPv4 address"
+    kind=$(sr_ipv4_kind "$SR_PUBLIC_IP")
+    [ -z "$kind" ] || fail "the public address $SR_PUBLIC_IP is a $kind address, which devices on the internet can't reach. Set SEBAS_RELAY_PUBLIC_IP to the address your router or server has on the internet"
+}
+
+resolve_settings() {
+    SR_LAN_IP=${SEBAS_RELAY_LAN_IP:-$(sr_default_route_ipv4)}
+    [ -n "$SR_LAN_IP" ] || fail "couldn't find this machine's address; set SEBAS_RELAY_LAN_IP (compose.yml uses host networking for this)"
+    sr_is_ipv4 "$SR_LAN_IP" || fail "SEBAS_RELAY_LAN_IP ($SR_LAN_IP) isn't an IPv4 address"
+
+    SR_PORT=${SEBAS_RELAY_PORT:-3478}
+    problem=$(sr_port_problem "$SR_PORT")
+    [ -z "$problem" ] || fail "SEBAS_RELAY_PORT ($SR_PORT): $problem"
+
+    SR_PORTS=${SEBAS_RELAY_PORTS:-49152-49251}
+    problem=$(sr_port_range_problem "$SR_PORTS")
+    [ -z "$problem" ] || fail "SEBAS_RELAY_PORTS ($SR_PORTS): $problem"
+
+    SR_MAX_SESSIONS=${SEBAS_RELAY_MAX_SESSIONS:-50}
+    case $SR_MAX_SESSIONS in
+        '' | *[!0-9]*) fail "SEBAS_RELAY_MAX_SESSIONS ($SR_MAX_SESSIONS) isn't a number" ;;
+    esac
+    range_size=$(( ${SR_PORTS#*-} - ${SR_PORTS%%-*} + 1 ))
+    [ "$SR_MAX_SESSIONS" -ge 1 ] && [ "$SR_MAX_SESSIONS" -le "$range_size" ] ||
+        fail "SEBAS_RELAY_MAX_SESSIONS ($SR_MAX_SESSIONS) must be between 1 and the number of relay ports ($range_size)"
+
+    SR_HOSTNAME=${SEBAS_RELAY_HOSTNAME:-}
+    # SR_REALM and the other SR_* settings are read by sr_render_config.
+    # shellcheck disable=SC2034
+    if [ -n "$SR_HOSTNAME" ]; then
+        problem=$(sr_hostname_problem "$SR_HOSTNAME")
+        [ -z "$problem" ] || fail "SEBAS_RELAY_HOSTNAME ($SR_HOSTNAME): $problem"
+        SR_REALM=$SR_HOSTNAME
+    else
+        SR_REALM=sebas-relay
+    fi
+
+    SR_CERT_FILE=${SEBAS_RELAY_CERT_FILE:-/certs/fullchain.pem}
+    SR_KEY_FILE=${SEBAS_RELAY_KEY_FILE:-/certs/privkey.pem}
+    SR_TLS_PORT=${SEBAS_RELAY_TLS_PORT:-5349}
+    SR_TLS=''
+    if [ -e "$SR_CERT_FILE" ] || [ -e "$SR_KEY_FILE" ]; then
+        for file in "$SR_CERT_FILE" "$SR_KEY_FILE"; do
+            [ -r "$file" ] || fail "TLS needs $file, readable by uid $(id -u) (the relay's user); see the README's TLS section"
+        done
+        [ -n "$SR_HOSTNAME" ] || fail "TLS needs SEBAS_RELAY_HOSTNAME, the name on the certificate"
+        problem=$(sr_port_problem "$SR_TLS_PORT")
+        [ -z "$problem" ] || fail "SEBAS_RELAY_TLS_PORT ($SR_TLS_PORT): $problem"
+        [ "$SR_TLS_PORT" != "$SR_PORT" ] || fail "SEBAS_RELAY_TLS_PORT must differ from SEBAS_RELAY_PORT"
+        SR_TLS=1
+        SR_TLS_PUBLIC_PORT=${SEBAS_RELAY_TLS_PUBLIC_PORT:-$SR_TLS_PORT}
+        problem=$(sr_port_problem "$SR_TLS_PUBLIC_PORT")
+        [ -z "$problem" ] || fail "SEBAS_RELAY_TLS_PUBLIC_PORT ($SR_TLS_PUBLIC_PORT): $problem"
+    else
+        SR_TLS_PUBLIC_PORT=''
+    fi
+
+    SR_LOG=${SEBAS_RELAY_LOG:-normal}
+    case $SR_LOG in
+        normal | quiet) ;;
+        *) fail "SEBAS_RELAY_LOG ($SR_LOG) must be normal or quiet" ;;
+    esac
+
+    SR_METRICS=${SEBAS_RELAY_METRICS:-}
+    if [ -n "$SR_METRICS" ]; then
+        sr_is_ipv4 "${SR_METRICS%:*}" && [ -z "$(sr_port_problem "${SR_METRICS##*:}")" ] ||
+            fail "SEBAS_RELAY_METRICS ($SR_METRICS) must be address:port, for example 127.0.0.1:9641"
+    fi
+}
+
+# --- Running ---------------------------------------------------------------------
+
+write_state() {
+    mkdir -p "$SR_RUN_DIR"
+    chmod 700 "$SR_RUN_DIR"
+    (umask 077 && sr_render_config >"$SR_RUN_DIR/turnserver.conf")
+    host=${SR_HOSTNAME:-$SR_PUBLIC_IP}
+    # shellcheck disable=SC2046 # one URL per line, no spaces
+    (umask 077 && sr_link_code "$SR_SECRET" $(sr_relay_urls "$host" "$SR_PORT" "$SR_TLS_PUBLIC_PORT") >"$SR_RUN_DIR/link")
+    (umask 077 && { sr_relay_urls "$host" "$SR_PORT" "$SR_TLS_PUBLIC_PORT"; printf '%s\n' "$SR_SECRET"; } >"$SR_RUN_DIR/manual")
+    (umask 077 && printf 'SR_LAN_IP=%s\nSR_PORT=%s\n' "$SR_LAN_IP" "$SR_PORT" >"$SR_RUN_DIR/state")
+}
+
+print_summary() {
+    host=${SR_HOSTNAME:-$SR_PUBLIC_IP}
+    say "kit $(kit_version), coturn $(turnserver --version 2>/dev/null || echo unknown)"
+    say "relaying from $SR_LAN_IP; public address $SR_PUBLIC_IP${SR_PUBLIC_IP_AUTO:+ (detected, re-checked every ${SR_IP_CHECK_SECONDS}s)}"
+    if [ "$SR_LAN_IP" != "$SR_PUBLIC_IP" ]; then
+        say "forward these ports from your router to $SR_LAN_IP:"
+    else
+        say "allow these ports in the server's firewall:"
+    fi
+    say "  UDP and TCP $SR_PORT (TURN)"
+    say "  UDP $SR_PORTS (relayed traffic)"
+    if [ -n "$SR_TLS" ]; then
+        if [ "$SR_TLS_PUBLIC_PORT" != "$SR_TLS_PORT" ]; then
+            say "  TCP $SR_TLS_PUBLIC_PORT -> $SR_TLS_PORT (TURN over TLS)"
+        else
+            say "  TCP $SR_TLS_PORT (TURN over TLS)"
+        fi
+    else
+        say "TLS is off. To get through strict networks, set SEBAS_RELAY_HOSTNAME and mount its certificate at $SR_CERT_FILE and $SR_KEY_FILE (README: TLS)"
+    fi
+    if [ -z "$SR_HOSTNAME" ]; then
+        say "no SEBAS_RELAY_HOSTNAME: Sebas will use $SR_PUBLIC_IP. If your public address changes, set a dynamic DNS name and link again"
+    fi
+    if [ "$(sr_ipv4_kind "$SR_LAN_IP")" = cgnat ]; then
+        say "warning: this machine has a carrier-grade NAT address ($SR_LAN_IP); a relay can't be reached here. Use a VPS (README: Can I host a relay?)"
+    fi
+    others=$(sr_other_udp_ports "$SR_LAN_IP" "$SR_PORT" "${SR_PORTS%%-*}" "${SR_PORTS#*-}" "${SR_PROC_NET:-/proc/net}")
+    if [ -n "$others" ]; then
+        say "note: other services listen for UDP on this machine (ports: $others). coturn always lets a relay reach its own"
+        say "  address, so your own Sebas devices (the only ones that get credentials) could reach them through the relay."
+        say "  Run the relay on a machine or VPS without other UDP services if that matters (README: Security)"
+    fi
+    say "link code (treat it like a password; it contains the secret):"
+    cat "$SR_RUN_DIR/link"
+    say "paste it in Sebas: Settings -> Network -> Your relay -> Paste link code, save, then run Test relay in the desktop app"
+}
+
+TURN_PID=''
+
+start_turnserver() {
+    turnserver -c "$SR_RUN_DIR/turnserver.conf" &
+    TURN_PID=$!
+}
+
+stop_turnserver() {
+    if [ -n "$TURN_PID" ] && kill -0 "$TURN_PID" 2>/dev/null; then
+        kill -TERM "$TURN_PID" 2>/dev/null || true
+        wait "$TURN_PID" 2>/dev/null || true
+    fi
+    TURN_PID=''
+}
+
+# Re-reads the settings (a rotated secret, a new address) and restarts coturn.
+restart_relay() {
+    say "restarting coturn: $1"
+    stop_turnserver
+    resolve_secret
+    write_state
+    start_turnserver
+    say "link code:"
+    cat "$SR_RUN_DIR/link"
+}
+
+file_stamp() {
+    stat -c '%Y:%s' "$SR_CERT_FILE" "$SR_KEY_FILE" 2>/dev/null | tr '\n' ' '
+}
+
+cmd_run() {
+    resolve_secret
+    resolve_settings
+    resolve_public_ip
+    write_state
+    print_summary
+
+    reload=''
+    trap 'stop_turnserver; exit 0' TERM INT
+    trap 'reload=1' HUP
+
+    start_turnserver
+    say "ready"
+    cert_stamp=$(file_stamp)
+    last_ip_check=$(date +%s)
+    while :; do
+        # A short sleep in the background keeps signals prompt.
+        sleep 5 &
+        wait $! 2>/dev/null || true
+        if [ -n "$reload" ]; then
+            reload=''
+            restart_relay "settings reloaded"
+            continue
+        fi
+        if ! kill -0 "$TURN_PID" 2>/dev/null; then
+            status=0
+            wait "$TURN_PID" || status=$?
+            say "coturn exited with status $status"
+            exit "$status"
+        fi
+        if [ -n "$SR_TLS" ]; then
+            stamp=$(file_stamp)
+            if [ "$stamp" != "$cert_stamp" ]; then
+                cert_stamp=$stamp
+                say "certificate changed; coturn reloads it"
+                kill -USR2 "$TURN_PID" 2>/dev/null || true
+            fi
+        fi
+        now=$(date +%s)
+        if [ -n "$SR_PUBLIC_IP_AUTO" ] && [ $((now - last_ip_check)) -ge "$SR_IP_CHECK_SECONDS" ]; then
+            last_ip_check=$now
+            seen=$(sr_stun_public_ip "$SR_STUN_SERVER" "$SR_STUN_PORT" || true)
+            if [ -n "$seen" ] && [ "$seen" != "$SR_PUBLIC_IP" ] && sr_is_ipv4 "$seen" && [ -z "$(sr_ipv4_kind "$seen")" ]; then
+                old=$SR_PUBLIC_IP
+                SR_PUBLIC_IP=$seen
+                restart_relay "public address changed from $old to $seen; sessions relayed right now reconnect"
+                if [ -z "$SR_HOSTNAME" ]; then
+                    say "without SEBAS_RELAY_HOSTNAME Sebas still has the old address: paste the new link code in Sebas"
+                fi
+            fi
+        fi
+    done
+}
+
+cmd_link() {
+    [ -s "$SR_RUN_DIR/link" ] || {
+        echo "sebas-relay: the relay isn't running yet; see its logs" >&2
+        exit 1
+    }
+    if [ "${1:-}" = --manual ]; then
+        echo "Relay addresses (one per row in Sebas: Settings -> Network -> Your relay):"
+        sed '$d' "$SR_RUN_DIR/manual" | sed 's/^/  /'
+        echo "Shared secret:"
+        tail -n 1 "$SR_RUN_DIR/manual" | sed 's/^/  /'
+    else
+        cat "$SR_RUN_DIR/link"
+    fi
+}
+
+cmd_rotate_secret() {
+    if [ -n "${SEBAS_RELAY_SECRET:-}${SEBAS_RELAY_SECRET_FILE:-}" ]; then
+        echo "sebas-relay: the secret comes from SEBAS_RELAY_SECRET or SEBAS_RELAY_SECRET_FILE; change it there and restart" >&2
+        exit 1
+    fi
+    old_link=$(cat "$SR_RUN_DIR/link" 2>/dev/null || true)
+    (umask 077 && sr_generate_secret >"$SR_DATA_DIR/secret.new" && mv "$SR_DATA_DIR/secret.new" "$SR_DATA_DIR/secret")
+    # PID 1 is the relay (or Docker's init, which passes the signal on).
+    kill -HUP 1
+    waited=0
+    while [ $waited -lt 30 ]; do
+        new_link=$(cat "$SR_RUN_DIR/link" 2>/dev/null || true)
+        if [ -n "$new_link" ] && [ "$new_link" != "$old_link" ]; then
+            echo "sebas-relay: new secret in use; the old link code no longer works. Paste this one in Sebas and save:" >&2
+            echo "$new_link"
+            exit 0
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    echo "sebas-relay: the secret was replaced, but the relay didn't pick it up; restart the container" >&2
+    exit 1
+}
+
+cmd_healthcheck() {
+    [ -r "$SR_RUN_DIR/state" ] || exit 1
+    # shellcheck disable=SC1091 # written by cmd_run
+    . "$SR_RUN_DIR/state"
+    timeout 5 turnutils_stunclient -p "$SR_PORT" "$SR_LAN_IP" 2>&1 | grep -q 'UDP reflexive addr'
+}
+
+case ${1:-run} in
+    run) cmd_run ;;
+    link) cmd_link "${2:-}" ;;
+    rotate-secret) cmd_rotate_secret ;;
+    healthcheck) cmd_healthcheck ;;
+    version) echo "sebas-relay $(kit_version), coturn $(turnserver --version 2>/dev/null || echo unknown)" ;;
+    *)
+        echo "usage: sebas-relay [run|link [--manual]|rotate-secret|healthcheck|version]" >&2
+        exit 2
+        ;;
+esac

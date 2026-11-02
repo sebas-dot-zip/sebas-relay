@@ -1,0 +1,49 @@
+# Your own Sebas relay. Start it with `docker compose up -d`, then read the
+# link code with `docker compose logs relay` and paste it in Sebas:
+# Settings -> Network -> Your relay -> Paste link code.
+# Optional settings go in a .env file next to this one (see .env.example).
+# Guide: https://sebas.zip/help/self-hosted-relay
+name: sebas-relay
+
+services:
+  relay:
+    image: ghcr.io/sebas-dot-zip/sebas-relay:1
+    restart: unless-stopped
+    # Host networking (Linux): the relay's port range needs no per-port Docker
+    # mapping, and the relay sees real client addresses.
+    network_mode: host
+    init: true
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      # The generated shared secret. Keep this volume: a new secret means
+      # pasting a new link code in Sebas.
+      - data:/data
+      # TLS (optional): a certificate and key for SEBAS_RELAY_HOSTNAME,
+      # readable by uid 3478. Uncomment and point at your files.
+      # - /etc/letsencrypt/live/relay.example.com/fullchain.pem:/certs/fullchain.pem:ro
+      # - /etc/letsencrypt/live/relay.example.com/privkey.pem:/certs/privkey.pem:ro
+    read_only: true
+    tmpfs:
+      - /run/sebas-relay:uid=3478,gid=3478,mode=0700
+      - /tmp:uid=3478,gid=3478,mode=0700
+    cap_drop:
+      - ALL
+    # coturn's binary carries this file capability and won't start without it
+    # in the container's set. It only takes effect for ports below 1024, which
+    # also needs no-new-privileges removed (README: TLS on port 443).
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  data:
