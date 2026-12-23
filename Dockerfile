@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # The official coturn image (Alpine), pinned by its multi-arch index digest.
-# Dependabot proposes new digests; coturn's version is in the label below.
-FROM coturn/coturn:4.18.0-r0-alpine@sha256:c29135c08565810d37053f384584392b7c24b69570fc81a721b878d6fe63e04e
+# Dependabot proposes new versions; change the coturn label below with them
+# (test/integration.sh compares it with the binary).
+FROM coturn/coturn:4.19.2-r0-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01
 
 ARG VERSION=dev
 ARG REVISION=unknown
@@ -30,7 +31,7 @@ LABEL org.opencontainers.image.title="sebas-relay" \
       org.opencontainers.image.licenses="Apache-2.0 AND BSD-3-Clause" \
       org.opencontainers.image.version="$VERSION" \
       org.opencontainers.image.revision="$REVISION" \
-      zip.sebas.relay.coturn.version="4.18.0"
+      zip.sebas.relay.coturn.version="4.19.2"
 
 USER 3478:3478
 VOLUME ["/data"]

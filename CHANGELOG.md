@@ -8,7 +8,7 @@ come from these entries.
 
 ### Added
 
-- First version: coturn 4.18.0 (official Alpine image) configured from the
+- First version: coturn 4.19.2 (official Alpine image) configured from the
   environment, with a generated shared secret, public address detection over
   STUN with a re-check every 5 minutes, TLS when a certificate is mounted (with
   reload on renewal), a fixed deny list for private and reserved peers, and a
