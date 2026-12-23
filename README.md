@@ -100,18 +100,35 @@ through networks that block everything but web traffic. It needs a DNS name and
 a certificate for it (Let's Encrypt via certbot, Caddy or acme.sh is fine):
 
 1. Set `SEBAS_RELAY_HOSTNAME`.
-2. Mount the certificate chain and key (see the comments in `compose.yml`). The
-   relay runs as uid 3478, so the files must be readable by it, for example
-   `chmod 644` the chain and `setfacl -m u:3478:r` the key.
+2. Put the certificate chain and key in a `certs` folder next to `compose.yml`,
+   as `fullchain.pem` and `privkey.pem`, and uncomment the `./certs` line in
+   `compose.yml`. The relay runs as uid 3478 and must be able to read them.
+   certbot's own files are readable by root only, so let a deploy hook copy them
+   after every renewal, for example
+   `/etc/letsencrypt/renewal-hooks/deploy/sebas-relay.sh` (`chmod 755`):
+
+   ```sh
+   #!/bin/sh
+   set -e
+   [ "$RENEWED_LINEAGE" = /etc/letsencrypt/live/relay.example.com ] || exit 0
+   cd /path/to/sebas-relay/certs
+   install -m 644 "$RENEWED_LINEAGE/fullchain.pem" fullchain.pem
+   install -m 600 -o 3478 -g 3478 "$RENEWED_LINEAGE/privkey.pem" privkey.pem
+   ```
+
+   Run it once by hand for the certificate you already have, with
+   `RENEWED_LINEAGE=/etc/letsencrypt/live/relay.example.com` set.
 3. At home, forward the router's TCP 443 to the relay's 5349 and set
    `SEBAS_RELAY_TLS_PUBLIC_PORT=443`. On a VPS with nothing else on 443, set
    `SEBAS_RELAY_TLS_PORT=443` and remove `security_opt: no-new-privileges` from
    `compose.yml`, which otherwise stops the relay binding a port below 1024.
 
 The relay reloads the certificate when the files change, so renewals need no
-restart. Link again afterwards: the link code now includes the `turns:` address.
+restart. Mount the folder, not the two files: Docker keeps showing a replaced
+file's old contents. Link again after turning TLS on: the link code now includes
+the `turns:` address.
 
-Without TLS, coturn logs two warnings at start ("Certificate file not found …").
+Without TLS, coturn logs warnings at start ("Certificate file not found …").
 They're expected and harmless.
 
 ## Commands

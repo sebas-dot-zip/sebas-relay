@@ -11,7 +11,7 @@ export LC_ALL=C
 image=${1:?usage: test/integration.sh IMAGE}
 internet=${INTEGRATION_INTERNET:-1}
 here=$(cd "$(dirname "$0")" && pwd)
-python_image=python:3.13-alpine@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8
+python_image=python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e
 id=$$
 net=sebas-relay-test-$id
 subnet_prefix=172.29.77
@@ -95,25 +95,50 @@ print(json.dumps(json.loads(base64.urlsafe_b64decode(data + "=" * (-len(data) % 
 ' "$1"
 }
 
+# A new certificate for relay.example.org in $work/certs, put in place the way
+# the README's deploy hook does it: as new files.
+issue_certificate() {
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -keyout "$work/privkey.new" -out "$work/leaf.csr" -subj "/CN=relay.example.org" 2>/dev/null
+    openssl x509 -req -in "$work/leaf.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial \
+        -days 1 -out "$work/leaf.pem" -extfile "$work/ext.cnf" 2>/dev/null
+    cat "$work/leaf.pem" "$work/ca.pem" >"$work/fullchain.new"
+    chmod 644 "$work/fullchain.new" "$work/privkey.new"
+    mv "$work/fullchain.new" "$work/certs/fullchain.pem"
+    mv "$work/privkey.new" "$work/certs/privkey.pem"
+}
+
+# The serial number of the certificate a relay serves. Argument: address.
+served_serial() {
+    docker run --rm --network "$net" -v "$work:/work:ro" "$python_image" python -c '
+import socket, ssl, sys
+context = ssl.create_default_context(cafile="/work/ca.pem")
+with context.wrap_socket(socket.create_connection((sys.argv[1], 5349), timeout=5), server_hostname="relay.example.org") as s:
+    print("serial=" + s.getpeercert()["serialNumber"])
+' "$1"
+}
+
 dns_flag=''
 [ "$internet" = 1 ] && dns_flag=--dns
+
+step "Image label"
+label=$(docker image inspect -f '{{index .Config.Labels "zip.sebas.relay.coturn.version"}}' "$image")
+actual=$(docker run --rm --entrypoint turnserver "$image" --version)
+[ "$label" = "$actual" ] || fail "the image's label says coturn $label, but it runs $actual; update the label in the Dockerfile"
+echo "ok   the label names the coturn version in the image ($actual)"
 
 step "TLS relay with a set secret, name and public address"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
     -keyout "$work/ca.key" -out "$work/ca.pem" -subj "/CN=sebas-relay test CA" \
     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign 2>/dev/null
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-    -keyout "$work/privkey.pem" -out "$work/leaf.csr" -subj "/CN=relay.example.org" 2>/dev/null
 printf 'subjectAltName=DNS:relay.example.org\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n' >"$work/ext.cnf"
-openssl x509 -req -in "$work/leaf.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial \
-    -days 1 -out "$work/leaf.pem" -extfile "$work/ext.cnf" 2>/dev/null
-cat "$work/leaf.pem" "$work/ca.pem" >"$work/fullchain.pem"
-chmod 644 "$work"/*.pem
+mkdir -m 755 "$work/certs"
+issue_certificate
 secret=Zx8-q3Lr_Vt0mPa9Kd2sWb7Hy1Nf4Ec6G
 start_relay tls 10 \
     -e SEBAS_RELAY_SECRET="$secret" -e SEBAS_RELAY_PUBLIC_IP=198.51.100.7 \
     -e SEBAS_RELAY_HOSTNAME=relay.example.org -e SEBAS_RELAY_TLS_PUBLIC_PORT=443 \
-    -v "$work/fullchain.pem:/certs/fullchain.pem:ro" -v "$work/privkey.pem:/certs/privkey.pem:ro"
+    -v "$work/certs:/certs:ro"
 wait_ready tls
 turn_check --host "$subnet_prefix.10" --secret "$secret" --relayed-ip 198.51.100.7 \
     --tls-host relay.example.org --tls-port 5349 --ca /work/ca.pem $dns_flag
@@ -128,6 +153,23 @@ docker logs "tls-$id" 2>&1 | grep -q 'TCP 443 -> 5349 (TURN over TLS)' || fail "
 echo "ok   start-up log lists the ports to forward"
 [ "$(docker exec "tls-$id" id -u)" = 3478 ] || fail "not running as uid 3478"
 echo "ok   runs as uid 3478"
+issue_certificate
+renewed=$(openssl x509 -noout -serial -in "$work/certs/fullchain.pem")
+waited=0
+until [ "$(served_serial "$subnet_prefix.10")" = "$renewed" ]; do
+    waited=$((waited + 1))
+    [ $waited -le 20 ] || { docker logs "tls-$id" >&2; fail "a renewed certificate isn't served"; }
+    sleep 1
+done
+echo "ok   a renewed certificate is served without a restart"
+
+step "A secret with characters coturn's configuration treats specially"
+special='="Zx8-q3Lr#Vt0mPa9Kd2s\Wb7Hy1Nf4Ec6;'
+start_relay special 13 -e SEBAS_RELAY_SECRET="$special" -e SEBAS_RELAY_PUBLIC_IP=198.51.100.10
+wait_ready special
+turn_check --host "$subnet_prefix.13" --secret "$special"
+if docker logs "special-$id" 2>&1 | grep -qF 'static-auth-secret'; then fail "the log contains the secret"; fi
+echo "ok   the secret works and isn't logged"
 
 step "Generated secret, kept in the data volume, and rotated"
 volume=sebas-relay-test-data-$id
@@ -173,7 +215,7 @@ expect_refusal local-name "it is a local name" \
     -e SEBAS_RELAY_SECRET="$secret" -e SEBAS_RELAY_PUBLIC_IP=198.51.100.9 -e SEBAS_RELAY_HOSTNAME=nas.local
 expect_refusal tls-without-name "TLS needs SEBAS_RELAY_HOSTNAME" \
     -e SEBAS_RELAY_SECRET="$secret" -e SEBAS_RELAY_PUBLIC_IP=198.51.100.9 \
-    -v "$work/fullchain.pem:/certs/fullchain.pem:ro" -v "$work/privkey.pem:/certs/privkey.pem:ro"
+    -v "$work/certs:/certs:ro"
 expect_refusal sessions "SEBAS_RELAY_MAX_SESSIONS (500) must be between 1 and the number of relay ports (100)" \
     -e SEBAS_RELAY_SECRET="$secret" -e SEBAS_RELAY_PUBLIC_IP=198.51.100.9 -e SEBAS_RELAY_MAX_SESSIONS=500
 

@@ -97,8 +97,9 @@ resolve_settings() {
         '' | *[!0-9]*) fail "SEBAS_RELAY_MAX_SESSIONS ($SR_MAX_SESSIONS) isn't a number" ;;
     esac
     range_size=$(( ${SR_PORTS#*-} - ${SR_PORTS%%-*} + 1 ))
-    [ "$SR_MAX_SESSIONS" -ge 1 ] && [ "$SR_MAX_SESSIONS" -le "$range_size" ] ||
+    if [ "$SR_MAX_SESSIONS" -lt 1 ] || [ "$SR_MAX_SESSIONS" -gt "$range_size" ]; then
         fail "SEBAS_RELAY_MAX_SESSIONS ($SR_MAX_SESSIONS) must be between 1 and the number of relay ports ($range_size)"
+    fi
 
     SR_HOSTNAME=${SEBAS_RELAY_HOSTNAME:-}
     # SR_REALM and the other SR_* settings are read by sr_render_config.
@@ -139,8 +140,9 @@ resolve_settings() {
 
     SR_METRICS=${SEBAS_RELAY_METRICS:-}
     if [ -n "$SR_METRICS" ]; then
-        sr_is_ipv4 "${SR_METRICS%:*}" && [ -z "$(sr_port_problem "${SR_METRICS##*:}")" ] ||
+        if ! sr_is_ipv4 "${SR_METRICS%:*}" || [ -n "$(sr_port_problem "${SR_METRICS##*:}")" ]; then
             fail "SEBAS_RELAY_METRICS ($SR_METRICS) must be address:port, for example 127.0.0.1:9641"
+        fi
     fi
 }
 
@@ -221,7 +223,7 @@ restart_relay() {
 }
 
 file_stamp() {
-    stat -c '%Y:%s' "$SR_CERT_FILE" "$SR_KEY_FILE" 2>/dev/null | tr '\n' ' '
+    stat -L -c '%Y:%s' "$SR_CERT_FILE" "$SR_KEY_FILE" 2>/dev/null | tr '\n' ' '
 }
 
 cmd_run() {

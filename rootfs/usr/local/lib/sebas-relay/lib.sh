@@ -259,7 +259,9 @@ sr_other_udp_ports() {
     done | sort -n -u | tr '\n' ' ' | sed 's/ $//'
 }
 
-# coturn's configuration. Reads the SR_* variables set by the entrypoint.
+# coturn's configuration. Reads the SR_* variables set by the entrypoint. The
+# secret is quoted because coturn otherwise drops a leading "=" or quote from
+# it, and logs the whole line when it ends with ";".
 sr_render_config() {
     cat <<EOF
 # Written by sebas-relay at start; don't edit (it is rewritten every start).
@@ -270,7 +272,7 @@ min-port=${SR_PORTS%%-*}
 max-port=${SR_PORTS#*-}
 pidfile=$SR_RUN_DIR/turnserver.pid
 use-auth-secret
-static-auth-secret=$SR_SECRET
+static-auth-secret="$SR_SECRET"
 realm=$SR_REALM
 server-name=$SR_REALM
 stale-nonce=600

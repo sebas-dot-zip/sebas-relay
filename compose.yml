@@ -20,10 +20,11 @@ services:
       # The generated shared secret. Keep this volume: a new secret means
       # pasting a new link code in Sebas.
       - data:/data
-      # TLS (optional): a certificate and key for SEBAS_RELAY_HOSTNAME,
-      # readable by uid 3478. Uncomment and point at your files.
-      # - /etc/letsencrypt/live/relay.example.com/fullchain.pem:/certs/fullchain.pem:ro
-      # - /etc/letsencrypt/live/relay.example.com/privkey.pem:/certs/privkey.pem:ro
+      # TLS (optional): a folder with fullchain.pem and privkey.pem for
+      # SEBAS_RELAY_HOSTNAME, readable by uid 3478 (README: TLS). Mount the
+      # folder, not the files: Docker keeps showing a replaced file's old
+      # contents, so the relay would miss renewals.
+      # - ./certs:/certs:ro
     read_only: true
     tmpfs:
       - /run/sebas-relay:uid=3478,gid=3478,mode=0700
