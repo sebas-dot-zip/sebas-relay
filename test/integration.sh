@@ -140,9 +140,9 @@ start_relay tls 10 \
     -e SEBAS_RELAY_HOSTNAME=relay.example.org -e SEBAS_RELAY_TLS_PUBLIC_PORT=443 \
     -v "$work/certs:/certs:ro"
 wait_ready tls
-turn_check --host "$subnet_prefix.10" --secret "$secret" --relayed-ip 198.51.100.7 \
+turn_check --host "$subnet_prefix.10" --secret="$secret" --relayed-ip 198.51.100.7 \
     --tls-host relay.example.org --tls-port 5349 --ca /work/ca.pem $dns_flag
-turn_check --host "$subnet_prefix.10" --secret "wrong-0123456789abcdefghijklmnopqrstuv" --expect-auth-failure
+turn_check --host "$subnet_prefix.10" --secret="wrong-0123456789abcdefghijklmnopqrstuv" --expect-auth-failure
 expected='{"secret": "Zx8-q3Lr_Vt0mPa9Kd2sWb7Hy1Nf4Ec6G", "urls": ["turn:relay.example.org:3478", "turns:relay.example.org:443", "turn:relay.example.org:3478?transport=tcp"]}'
 actual=$(link_json "$(docker exec "tls-$id" sebas-relay link)")
 [ "$actual" = "$expected" ] || fail "link code: $actual"
@@ -167,7 +167,7 @@ step "A secret with characters coturn's configuration treats specially"
 special='="Zx8-q3Lr#Vt0mPa9Kd2s\Wb7Hy1Nf4Ec6;'
 start_relay special 13 -e SEBAS_RELAY_SECRET="$special" -e SEBAS_RELAY_PUBLIC_IP=198.51.100.10
 wait_ready special
-turn_check --host "$subnet_prefix.13" --secret "$special"
+turn_check --host "$subnet_prefix.13" --secret="$special"
 if docker logs "special-$id" 2>&1 | grep -qF 'static-auth-secret'; then fail "the log contains the secret"; fi
 echo "ok   the secret works and isn't logged"
 
@@ -178,7 +178,7 @@ start_relay gen 11 -e SEBAS_RELAY_PUBLIC_IP=198.51.100.8 -v "$volume:/data"
 wait_ready gen
 generated=$(docker exec "gen-$id" cat /data/secret)
 [ ${#generated} = 43 ] || fail "generated secret has ${#generated} characters"
-turn_check --host "$subnet_prefix.11" --secret "$generated" --relayed-ip 198.51.100.8
+turn_check --host "$subnet_prefix.11" --secret="$generated" --relayed-ip 198.51.100.8
 expected="{\"secret\": \"$generated\", \"urls\": [\"turn:198.51.100.8:3478\", \"turn:198.51.100.8:3478?transport=tcp\"]}"
 actual=$(link_json "$(docker exec "gen-$id" sebas-relay link)")
 [ "$actual" = "$expected" ] || fail "link code without a name or TLS: $actual"
@@ -192,8 +192,8 @@ rotated=$(docker exec "gen-$id" cat /data/secret)
 [ "$rotated" != "$generated" ] || fail "rotate-secret kept the secret"
 actual=$(link_json "$(cat "$work/rotated")")
 case $actual in *"$rotated"*) ;; *) fail "rotate-secret printed a link code without the new secret" ;; esac
-turn_check --host "$subnet_prefix.11" --secret "$generated" --expect-auth-failure
-turn_check --host "$subnet_prefix.11" --secret "$rotated"
+turn_check --host "$subnet_prefix.11" --secret="$generated" --expect-auth-failure
+turn_check --host "$subnet_prefix.11" --secret="$rotated"
 echo "ok   rotate-secret: old secret refused, new one works"
 docker restart "gen-$id" >/dev/null
 wait_ready gen
